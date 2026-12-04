@@ -14,8 +14,8 @@
 use std::process::Command;
 
 fn main() {
-    println!("cargo:rerun-if-changed=.git/HEAD");
-    println!("cargo:rerun-if-changed=.git/refs");
+    watch_git_path("HEAD");
+    watch_git_path("refs");
 
     let pkg_version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
     let expected_tag = format!("v{pkg_version}");
@@ -34,4 +34,26 @@ fn main() {
     };
 
     println!("cargo:rustc-env=GLOMERIS_BUILD_REV={build_rev}");
+}
+
+/// Tells Cargo to rerun this script when a git path changes.
+///
+/// A hard-coded `.git/HEAD` does not exist in a linked worktree, where `.git`
+/// is a file, so Cargo treated the package as always dirty and reran this
+/// script on every build (HORO-2688). `git rev-parse --git-path` resolves the
+/// real location: the per-worktree git dir for `HEAD`, the shared common dir
+/// for `refs`. Without a usable `git` it falls back to the previous literal
+/// path, which keeps the old behaviour (and `describe` then yields `unknown`).
+fn watch_git_path(name: &str) {
+    let resolved = Command::new("git")
+        .args(["rev-parse", "--git-path", name])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|p| !p.is_empty());
+    match resolved {
+        Some(path) => println!("cargo:rerun-if-changed={path}"),
+        None => println!("cargo:rerun-if-changed=.git/{name}"),
+    }
 }
