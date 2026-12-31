@@ -146,6 +146,9 @@ fn run_git_with(
         .env("LC_ALL", "C")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
+        // Takes precedence over the repository's own `protocol.<name>.allow`,
+        // which `-c protocol.allow=never` alone would not.
+        .env("GIT_ALLOW_PROTOCOL", "none")
         .env("GIT_TERMINAL_PROMPT", "0");
     // Ambient invocation overrides describe another repository, not this path,
     // and inherited config injection must not reach the probe.
