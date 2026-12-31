@@ -53,14 +53,30 @@ impl GitProbe for GitCliProbe {
         let status = match run_git_with(
             &repo_root,
             &filter_overrides,
-            &["status", "--porcelain", "--untracked-files=normal"],
+            // Submodules are not inspected: their status would run under the
+            // submodule's own config and attributes, which are as untrusted as
+            // this repository's. Their content is accounted for below.
+            &[
+                "status",
+                "--porcelain",
+                "--untracked-files=normal",
+                "--ignore-submodules=dirty",
+            ],
             timeout,
         ) {
             Ok(output) if output.status.success() => output,
             Ok(_) => return ProbeOutcome::Unavailable(ProbeReason::Failed),
             Err(outcome) => return outcome,
         };
-        let (dirty, untracked) = parse_status_porcelain(&status.stdout);
+        let (mut dirty, untracked) = parse_status_porcelain(&status.stdout);
+        // Content inside a submodule was deliberately not inspected, so it
+        // cannot be vouched for: a repository that records one is reported
+        // dirty (the protective answer) rather than clean.
+        match has_submodule(&repo_root, timeout) {
+            Ok(true) => dirty = true,
+            Ok(false) => {}
+            Err(outcome) => return outcome,
+        }
 
         let dirs = match run_git(
             &repo_root,
@@ -114,6 +130,11 @@ fn run_git_with(
             "core.fsmonitor=false",
             "-c",
             "core.hooksPath=/dev/null",
+            // A missing object in a partial clone would otherwise be fetched
+            // lazily through the repository's own promisor remote and
+            // transport command.
+            "-c",
+            "protocol.allow=never",
         ])
         .args(
             config_overrides
@@ -121,7 +142,11 @@ fn run_git_with(
                 .flat_map(|pair| ["-c", pair.as_str()]),
         );
     command.arg("-C").arg(path).args(args);
-    command.env("LC_ALL", "C").env("GIT_OPTIONAL_LOCKS", "0");
+    command
+        .env("LC_ALL", "C")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0");
     // Ambient invocation overrides describe another repository, not this path,
     // and inherited config injection must not reach the probe.
     for variable in [
@@ -140,6 +165,21 @@ fn run_git_with(
         CommandOutcome::SpawnFailed => Err(ProbeOutcome::Unavailable(ProbeReason::Failed)),
         CommandOutcome::Completed(output) => Ok(output),
     }
+}
+
+/// Whether the index records a submodule (a gitlink entry, mode 160000).
+fn has_submodule(
+    repo_root: &Path,
+    timeout: Duration,
+) -> Result<bool, ProbeOutcome<Option<GitState>>> {
+    let listing = run_git(repo_root, &["ls-files", "--stage", "-z"], timeout)?;
+    if !listing.status.success() {
+        return Err(ProbeOutcome::Unavailable(ProbeReason::Failed));
+    }
+    Ok(listing
+        .stdout
+        .split(|byte| *byte == 0)
+        .any(|entry| entry.starts_with(b"160000 ")))
 }
 
 /// `git status` runs a repository's `filter.<name>.clean|process` command to
