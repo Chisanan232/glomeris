@@ -50,6 +50,14 @@ impl Action for NodeCleanNodeModules {
             }
         };
 
+        // SPE-435, second line of defence: this action only ever deletes a
+        // directory actually named `node_modules`, whatever the detector said.
+        if node_modules_path.file_name() != Some(std::ffi::OsStr::new("node_modules")) {
+            return Err(ActionError::Unsupported(
+                "node_modules resource path must end in node_modules".to_string(),
+            ));
+        }
+
         let explain = format!(
             "Delete {} directly (no single safe cleanup command spans npm/pnpm/yarn)",
             node_modules_path.display()
@@ -127,6 +135,24 @@ mod tests {
             collected_at: SystemTime::UNIX_EPOCH,
             sources: Vec::new(),
         }
+    }
+
+    /// SPE-435, second line of defence: whatever the detector reported, the
+    /// action only ever deletes a directory actually named `node_modules`.
+    #[test]
+    fn a_path_not_named_node_modules_is_refused() {
+        for path in ["/tmp/x/precious-data", "/tmp/x/node_modules/pkg", "/"] {
+            let ev = evidence_for(PathBuf::from(path), RK::NodeModules);
+            assert!(
+                matches!(
+                    NodeCleanNodeModules.plan(&ev),
+                    Err(ActionError::Unsupported(_))
+                ),
+                "{path} must not become a DeletePath"
+            );
+        }
+        let ok = evidence_for(PathBuf::from("/tmp/x/node_modules"), RK::NodeModules);
+        assert!(NodeCleanNodeModules.plan(&ok).is_ok());
     }
 
     #[test]
