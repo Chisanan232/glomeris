@@ -301,6 +301,76 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// SPE-497: a scanned repository is untrusted input. Its own config and
+    /// attributes must never make the probe execute a command.
+    #[test]
+    fn probing_a_repository_never_runs_commands_named_by_its_own_config() {
+        let base =
+            std::env::temp_dir().join(format!("glomeris-git-hostile-{}", std::process::id()));
+        let markers = base.join("markers");
+        let root = base.join("repo");
+        std::fs::create_dir_all(&markers).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&root)
+                    .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "git {args:?} failed"
+            );
+        };
+        git(&["init", "-q"]);
+        // Same-size content change so `git status` has to run the clean filter
+        // (via .gitattributes in one file, .git/info/attributes in the other).
+        std::fs::write(root.join("tracked-a.txt"), "aaaa\n").unwrap();
+        std::fs::write(root.join("tracked-b.txt"), "aaaa\n").unwrap();
+        std::fs::write(root.join(".gitattributes"), "tracked-a.txt filter=evil_a\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        std::fs::write(
+            root.join(".git/info/attributes"),
+            "tracked-b.txt filter=evil_b\n",
+        )
+        .unwrap();
+        let marker = |name: &str| markers.join(name);
+        let touch = |name: &str| format!("touch {}; cat", marker(name).display());
+        git(&[
+            "config",
+            "core.fsmonitor",
+            &format!("touch {}; echo", marker("fsmonitor").display()),
+        ]);
+        git(&["config", "filter.evil_a.clean", &touch("filter_a")]);
+        git(&["config", "filter.evil_b.clean", &touch("filter_b")]);
+        git(&[
+            "config",
+            "filter.evil_b.process",
+            &touch("filter_b_process"),
+        ]);
+        std::fs::write(root.join("tracked-a.txt"), "bbbb\n").unwrap();
+        std::fs::write(root.join("tracked-b.txt"), "bbbb\n").unwrap();
+
+        let state = GitCliProbe.state_of(&root, Duration::from_secs(5));
+
+        let ran: Vec<String> = std::fs::read_dir(&markers)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(ran.is_empty(), "repository config executed: {ran:?}");
+        assert!(
+            matches!(
+                state,
+                ProbeOutcome::Observed(Some(GitState { dirty: true, .. }))
+            ),
+            "dirty state must still be observed"
+        );
+    }
+
     #[test]
     fn untracked_status_cannot_be_suppressed_by_repository_config() {
         let root =
