@@ -61,7 +61,30 @@ impl Detector for NodeDetector {
                 continue;
             }
             let node_modules: PathBuf = root.join("node_modules");
+            // SPE-435: a `node_modules` that is itself a symlink (worktrees
+            // sharing dependencies) resolves to a directory this project does
+            // not own, and canonicalising it would hand that target to the
+            // delete action. It is not this project's resource: skip it.
+            match std::fs::symlink_metadata(&node_modules) {
+                Ok(meta) if meta.file_type().is_symlink() => continue,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    saw_permission_error = true;
+                    continue;
+                }
+                Err(_) => continue,
+            }
             match node_modules.canonicalize() {
+                // A link elsewhere in the path can still leave the root; only
+                // the root's own (canonical) `node_modules/` is reported.
+                Ok(canonical)
+                    if root.canonicalize().map_or(true, |canonical_root| {
+                        !canonical.starts_with(&canonical_root)
+                    }) =>
+                {
+                    let _ = canonical;
+                    continue;
+                }
                 Ok(canonical) => {
                     let resource = ResourceId::new(
                         ResourceKind::NodeModules,

@@ -50,6 +50,14 @@ impl Action for NodeCleanNodeModules {
             }
         };
 
+        // SPE-435, second line of defence: this action only ever deletes a
+        // directory actually named `node_modules`, whatever the detector said.
+        if node_modules_path.file_name() != Some(std::ffi::OsStr::new("node_modules")) {
+            return Err(ActionError::Unsupported(
+                "node_modules resource path must end in node_modules".to_string(),
+            ));
+        }
+
         let explain = format!(
             "Delete {} directly (no single safe cleanup command spans npm/pnpm/yarn)",
             node_modules_path.display()
