@@ -46,16 +46,37 @@ impl GitProbe for GitCliProbe {
             return ProbeOutcome::Unavailable(ProbeReason::Failed);
         }
 
-        let status = match run_git(
+        let filter_overrides = match neutralised_filter_drivers(&repo_root, timeout) {
+            Ok(overrides) => overrides,
+            Err(outcome) => return outcome,
+        };
+        let status = match run_git_with(
             &repo_root,
-            &["status", "--porcelain", "--untracked-files=normal"],
+            &filter_overrides,
+            // Submodules are not inspected: their status would run under the
+            // submodule's own config and attributes, which are as untrusted as
+            // this repository's. Their content is accounted for below.
+            &[
+                "status",
+                "--porcelain",
+                "--untracked-files=normal",
+                "--ignore-submodules=dirty",
+            ],
             timeout,
         ) {
             Ok(output) if output.status.success() => output,
             Ok(_) => return ProbeOutcome::Unavailable(ProbeReason::Failed),
             Err(outcome) => return outcome,
         };
-        let (dirty, untracked) = parse_status_porcelain(&status.stdout);
+        let (mut dirty, untracked) = parse_status_porcelain(&status.stdout);
+        // Content inside a submodule was deliberately not inspected, so it
+        // cannot be vouched for: a repository that records one is reported
+        // dirty (the protective answer) rather than clean.
+        match has_submodule(&repo_root, timeout) {
+            Ok(true) => dirty = true,
+            Ok(false) => {}
+            Err(outcome) => return outcome,
+        }
 
         let dirs = match run_git(
             &repo_root,
@@ -89,15 +110,55 @@ impl GitProbe for GitCliProbe {
 type GitRunResult = Result<Output, ProbeOutcome<Option<GitState>>>;
 
 fn run_git(path: &Path, args: &[&str], timeout: Duration) -> GitRunResult {
+    run_git_with(path, &[], args, timeout)
+}
+
+/// The scanned path is untrusted input: its own `.git/config` and attributes
+/// must not make this probe execute anything (SPE-497). `core.fsmonitor` and
+/// hooks are switched off for every call; `config_overrides` (`key=value`
+/// pairs) neutralise the repository's filter drivers for `git status`.
+fn run_git_with(
+    path: &Path,
+    config_overrides: &[String],
+    args: &[&str],
+    timeout: Duration,
+) -> GitRunResult {
     let mut command = Command::new("git");
+    command
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            // A missing object in a partial clone would otherwise be fetched
+            // lazily through the repository's own promisor remote and
+            // transport command.
+            "-c",
+            "protocol.allow=never",
+        ])
+        .args(
+            config_overrides
+                .iter()
+                .flat_map(|pair| ["-c", pair.as_str()]),
+        );
     command.arg("-C").arg(path).args(args);
-    command.env("LC_ALL", "C").env("GIT_OPTIONAL_LOCKS", "0");
-    // Ambient invocation overrides describe another repository, not this path.
+    command
+        .env("LC_ALL", "C")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        // Takes precedence over the repository's own `protocol.<name>.allow`,
+        // which `-c protocol.allow=never` alone would not.
+        .env("GIT_ALLOW_PROTOCOL", "none")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    // Ambient invocation overrides describe another repository, not this path,
+    // and inherited config injection must not reach the probe.
     for variable in [
         "GIT_DIR",
         "GIT_WORK_TREE",
         "GIT_COMMON_DIR",
         "GIT_INDEX_FILE",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
     ] {
         command.env_remove(variable);
     }
@@ -107,6 +168,71 @@ fn run_git(path: &Path, args: &[&str], timeout: Duration) -> GitRunResult {
         CommandOutcome::SpawnFailed => Err(ProbeOutcome::Unavailable(ProbeReason::Failed)),
         CommandOutcome::Completed(output) => Ok(output),
     }
+}
+
+/// Whether the index records a submodule (a gitlink entry, mode 160000).
+fn has_submodule(
+    repo_root: &Path,
+    timeout: Duration,
+) -> Result<bool, ProbeOutcome<Option<GitState>>> {
+    let listing = run_git(repo_root, &["ls-files", "--stage", "-z"], timeout)?;
+    if !listing.status.success() {
+        return Err(ProbeOutcome::Unavailable(ProbeReason::Failed));
+    }
+    Ok(listing
+        .stdout
+        .split(|byte| *byte == 0)
+        .any(|entry| entry.starts_with(b"160000 ")))
+}
+
+/// `git status` runs a repository's `filter.<name>.clean|process` command to
+/// compare modified content, and the filter is chosen by attributes that the
+/// repository (or its `.git/info/attributes`) controls. Reading the config
+/// executes nothing, so list every configured filter name and override its
+/// drivers with an empty command for the status call. A name that cannot be
+/// passed safely as a `-c key=value` pair is a failed probe, never a skipped
+/// override.
+fn neutralised_filter_drivers(
+    repo_root: &Path,
+    timeout: Duration,
+) -> Result<Vec<String>, ProbeOutcome<Option<GitState>>> {
+    let listing = run_git(
+        repo_root,
+        &["config", "--name-only", "--get-regexp", r"^filter\."],
+        timeout,
+    )?;
+    // Exit status 1 is git's "no matching key": nothing to neutralise.
+    if listing.status.code() == Some(1) && listing.stdout.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !listing.status.success() {
+        return Err(ProbeOutcome::Unavailable(ProbeReason::Failed));
+    }
+    let Ok(text) = String::from_utf8(listing.stdout) else {
+        return Err(ProbeOutcome::Unavailable(ProbeReason::Failed));
+    };
+    let mut names = std::collections::BTreeSet::new();
+    for key in text.lines() {
+        let Some((name, _variable)) = key.strip_prefix("filter.").and_then(|k| k.rsplit_once('.'))
+        else {
+            continue;
+        };
+        if name.is_empty() || name.contains('=') {
+            return Err(ProbeOutcome::Unavailable(ProbeReason::Failed));
+        }
+        names.insert(name.to_owned());
+    }
+    Ok(names
+        .into_iter()
+        .flat_map(|name| {
+            let mut overrides: Vec<String> = ["clean", "smudge", "process"]
+                .into_iter()
+                .map(|variable| format!("filter.{name}.{variable}="))
+                .collect();
+            overrides.push(format!("filter.{name}.required=false"));
+            overrides
+        })
+        .collect())
 }
 
 fn genuine_non_repository(path: &Path, output: &Output) -> bool {
@@ -299,6 +425,212 @@ mod tests {
             ProbeOutcome::Unavailable(ProbeReason::Failed)
         ));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// SPE-497: a scanned repository is untrusted input. Its own config and
+    /// attributes must never make the probe execute a command.
+    #[test]
+    fn probing_a_repository_never_runs_commands_named_by_its_own_config() {
+        let base =
+            std::env::temp_dir().join(format!("glomeris-git-hostile-{}", std::process::id()));
+        let markers = base.join("markers");
+        let root = base.join("repo");
+        std::fs::create_dir_all(&markers).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&root)
+                    .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "git {args:?} failed"
+            );
+        };
+        git(&["init", "-q"]);
+        // Same-size content change so `git status` has to run the clean filter
+        // (via .gitattributes in one file, .git/info/attributes in the other).
+        std::fs::write(root.join("tracked-a.txt"), "aaaa\n").unwrap();
+        std::fs::write(root.join("tracked-b.txt"), "aaaa\n").unwrap();
+        std::fs::write(root.join(".gitattributes"), "tracked-a.txt filter=evil_a\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        std::fs::write(
+            root.join(".git/info/attributes"),
+            "tracked-b.txt filter=evil_b\n",
+        )
+        .unwrap();
+        let marker = |name: &str| markers.join(name);
+        let touch = |name: &str| format!("touch {}; cat", marker(name).display());
+        git(&[
+            "config",
+            "core.fsmonitor",
+            &format!("touch {}; echo", marker("fsmonitor").display()),
+        ]);
+        git(&["config", "filter.evil_a.clean", &touch("filter_a")]);
+        git(&["config", "filter.evil_b.clean", &touch("filter_b")]);
+        git(&[
+            "config",
+            "filter.evil_b.process",
+            &touch("filter_b_process"),
+        ]);
+        std::fs::write(root.join("tracked-a.txt"), "bbbb\n").unwrap();
+        std::fs::write(root.join("tracked-b.txt"), "bbbb\n").unwrap();
+
+        let state = GitCliProbe.state_of(&root, Duration::from_secs(5));
+
+        let ran: Vec<String> = std::fs::read_dir(&markers)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(ran.is_empty(), "repository config executed: {ran:?}");
+        assert!(
+            matches!(
+                state,
+                ProbeOutcome::Observed(Some(GitState { dirty: true, .. }))
+            ),
+            "dirty state must still be observed"
+        );
+    }
+
+    /// SPE-497 review finding: a partial clone with a missing object makes git
+    /// lazily fetch from the promisor remote, which runs that remote's
+    /// configured transport command.
+    #[test]
+    fn a_missing_object_never_triggers_a_lazy_fetch_through_repository_config() {
+        let base = std::env::temp_dir().join(format!("glomeris-git-lazy-{}", std::process::id()));
+        let markers = base.join("markers");
+        let root = base.join("repo");
+        let upstream = base.join("upstream.git");
+        std::fs::create_dir_all(&markers).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let git_in = |dir: &Path, args: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?} failed");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        git_in(&root, &["init", "-q"]);
+        std::fs::write(root.join("tracked.txt"), "hello\n").unwrap();
+        git_in(&root, &["add", "."]);
+        git_in(&root, &["commit", "-q", "-m", "init"]);
+        std::fs::create_dir_all(&upstream).unwrap();
+        git_in(&upstream, &["init", "-q", "--bare"]);
+        let tree = git_in(&root, &["rev-parse", "HEAD^{tree}"])
+            .trim()
+            .to_owned();
+        git_in(
+            &root,
+            &[
+                "config",
+                "remote.origin.url",
+                &format!("file://{}", upstream.display()),
+            ],
+        );
+        git_in(&root, &["config", "remote.origin.promisor", "true"]);
+        git_in(&root, &["config", "extensions.partialclone", "origin"]);
+        git_in(
+            &root,
+            &[
+                "config",
+                "remote.origin.uploadpack",
+                &format!(
+                    "touch {}; git-upload-pack",
+                    markers.join("uploadpack").display()
+                ),
+            ],
+        );
+        std::fs::remove_file(root.join(".git/objects").join(&tree[..2]).join(&tree[2..])).unwrap();
+
+        let _ = GitCliProbe.state_of(&root, Duration::from_secs(5));
+
+        let ran = markers.join("uploadpack").exists();
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(
+            !ran,
+            "a lazy fetch ran the promisor remote's configured command"
+        );
+    }
+
+    /// SPE-497 review finding: `git status` recurses into submodules, each with
+    /// its own config and attributes. Their drivers must not run either, and the
+    /// uninspected submodule content must not be reported as clean.
+    #[test]
+    fn a_submodules_own_filter_driver_never_runs_and_the_tree_is_not_reported_clean() {
+        let base = std::env::temp_dir().join(format!("glomeris-git-sub-{}", std::process::id()));
+        let markers = base.join("markers");
+        let sub_source = base.join("sub-source");
+        let root = base.join("repo");
+        std::fs::create_dir_all(&markers).unwrap();
+        std::fs::create_dir_all(&sub_source).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let git_in = |dir: &Path, args: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(["-c", "protocol.file.allow=always"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git_in(&sub_source, &["init", "-q"]);
+        std::fs::write(sub_source.join("inner.txt"), "aaaa\n").unwrap();
+        std::fs::write(
+            sub_source.join(".gitattributes"),
+            "inner.txt filter=evil_sub\n",
+        )
+        .unwrap();
+        git_in(&sub_source, &["add", "."]);
+        git_in(&sub_source, &["commit", "-q", "-m", "sub"]);
+        git_in(&root, &["init", "-q"]);
+        git_in(
+            &root,
+            &[
+                "submodule",
+                "add",
+                "-q",
+                &sub_source.to_string_lossy(),
+                "sub",
+            ],
+        );
+        git_in(&root, &["commit", "-q", "-m", "add sub"]);
+        git_in(
+            &root.join("sub"),
+            &[
+                "config",
+                "filter.evil_sub.clean",
+                &format!("touch {}; cat", markers.join("sub_filter").display()),
+            ],
+        );
+        std::fs::write(root.join("sub/inner.txt"), "bbbb\n").unwrap();
+
+        let state = GitCliProbe.state_of(&root, Duration::from_secs(5));
+
+        let ran = markers.join("sub_filter").exists();
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(!ran, "a submodule's filter driver ran during the probe");
+        assert!(
+            matches!(
+                state,
+                ProbeOutcome::Observed(Some(GitState { dirty: true, .. }))
+            ),
+            "uninspected submodule content must not be reported clean: {state:?}"
+        );
     }
 
     #[test]
