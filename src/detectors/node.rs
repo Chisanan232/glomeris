@@ -334,6 +334,66 @@ mod tests {
         fs::remove_dir_all(&root).ok();
     }
 
+    /// SPE-435: a symlinked `node_modules` (worktrees sharing dependencies) must
+    /// not make the detector report the link's target as a deletable resource,
+    /// whether the target is another project's `node_modules` or any other
+    /// directory outside the configured root.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_node_modules_is_never_reported_as_a_resource() {
+        let outside = make_temp_dir("node-symlink-outside");
+        let other_project = outside.join("other-project");
+        fs::create_dir_all(other_project.join("node_modules/pkg")).unwrap();
+        fs::write(other_project.join("node_modules/pkg/index.js"), b"keep").unwrap();
+        let arbitrary = outside.join("arbitrary-data");
+        fs::create_dir_all(&arbitrary).unwrap();
+        fs::write(arbitrary.join("precious.txt"), b"keep").unwrap();
+
+        for target in [other_project.join("node_modules"), arbitrary.clone()] {
+            let root = make_temp_dir("node-symlink-root");
+            std::os::unix::fs::symlink(&target, root.join("node_modules")).unwrap();
+            let ctx = DiscoveryContext::new("/tmp").with_known_project_roots(vec![root.clone()]);
+
+            let status = NodeDetector.discover(&ctx);
+            fs::remove_dir_all(&root).ok();
+
+            match status {
+                DetectorStatus::Found(evidence) => assert!(
+                    evidence.is_empty(),
+                    "symlink to {} was reported as a node_modules resource: {evidence:?}",
+                    target.display()
+                ),
+                other => panic!("expected Found(empty), got {other:?}"),
+            }
+        }
+        assert!(other_project.join("node_modules/pkg/index.js").exists());
+        assert!(arbitrary.join("precious.txt").exists());
+        fs::remove_dir_all(&outside).ok();
+    }
+
+    /// The root itself may sit behind a symlink (`/tmp` on macOS, a linked
+    /// checkout): a real `node_modules` inside it is still the project's own.
+    #[cfg(unix)]
+    #[test]
+    fn a_real_node_modules_under_a_symlinked_root_is_still_reported() {
+        let real_root = make_temp_dir("node-real-root");
+        fs::create_dir_all(real_root.join("node_modules/pkg")).unwrap();
+        fs::write(real_root.join("node_modules/pkg/index.js"), vec![0u8; 512]).unwrap();
+        let link_parent = make_temp_dir("node-link-parent");
+        let linked_root = link_parent.join("project");
+        std::os::unix::fs::symlink(&real_root, &linked_root).unwrap();
+
+        let ctx = DiscoveryContext::new("/tmp").with_known_project_roots(vec![linked_root]);
+        let status = NodeDetector.discover(&ctx);
+        fs::remove_dir_all(&link_parent).ok();
+        fs::remove_dir_all(&real_root).ok();
+
+        match status {
+            DetectorStatus::Found(evidence) => assert_eq!(evidence.len(), 1),
+            other => panic!("expected Found, got {other:?}"),
+        }
+    }
+
     #[test]
     fn npm_cache_detector_id_and_kinds_are_stable() {
         assert_eq!(
