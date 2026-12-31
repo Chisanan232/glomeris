@@ -225,10 +225,12 @@ fn neutralised_filter_drivers(
     Ok(names
         .into_iter()
         .flat_map(|name| {
-            ["clean", "smudge", "process"]
+            let mut overrides: Vec<String> = ["clean", "smudge", "process"]
                 .into_iter()
-                .map(move |variable| format!("filter.{name}.{variable}="))
-                .chain(std::iter::once(format!("filter.{name}.required=false")))
+                .map(|variable| format!("filter.{name}.{variable}="))
+                .collect();
+            overrides.push(format!("filter.{name}.required=false"));
+            overrides
         })
         .collect())
 }
