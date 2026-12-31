@@ -46,8 +46,13 @@ impl GitProbe for GitCliProbe {
             return ProbeOutcome::Unavailable(ProbeReason::Failed);
         }
 
-        let status = match run_git(
+        let filter_overrides = match neutralised_filter_drivers(&repo_root, timeout) {
+            Ok(overrides) => overrides,
+            Err(outcome) => return outcome,
+        };
+        let status = match run_git_with(
             &repo_root,
+            &filter_overrides,
             &["status", "--porcelain", "--untracked-files=normal"],
             timeout,
         ) {
@@ -89,15 +94,43 @@ impl GitProbe for GitCliProbe {
 type GitRunResult = Result<Output, ProbeOutcome<Option<GitState>>>;
 
 fn run_git(path: &Path, args: &[&str], timeout: Duration) -> GitRunResult {
+    run_git_with(path, &[], args, timeout)
+}
+
+/// The scanned path is untrusted input: its own `.git/config` and attributes
+/// must not make this probe execute anything (SPE-497). `core.fsmonitor` and
+/// hooks are switched off for every call; `config_overrides` (`key=value`
+/// pairs) neutralise the repository's filter drivers for `git status`.
+fn run_git_with(
+    path: &Path,
+    config_overrides: &[String],
+    args: &[&str],
+    timeout: Duration,
+) -> GitRunResult {
     let mut command = Command::new("git");
+    command
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(
+            config_overrides
+                .iter()
+                .flat_map(|pair| ["-c", pair.as_str()]),
+        );
     command.arg("-C").arg(path).args(args);
     command.env("LC_ALL", "C").env("GIT_OPTIONAL_LOCKS", "0");
-    // Ambient invocation overrides describe another repository, not this path.
+    // Ambient invocation overrides describe another repository, not this path,
+    // and inherited config injection must not reach the probe.
     for variable in [
         "GIT_DIR",
         "GIT_WORK_TREE",
         "GIT_COMMON_DIR",
         "GIT_INDEX_FILE",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
     ] {
         command.env_remove(variable);
     }
@@ -107,6 +140,54 @@ fn run_git(path: &Path, args: &[&str], timeout: Duration) -> GitRunResult {
         CommandOutcome::SpawnFailed => Err(ProbeOutcome::Unavailable(ProbeReason::Failed)),
         CommandOutcome::Completed(output) => Ok(output),
     }
+}
+
+/// `git status` runs a repository's `filter.<name>.clean|process` command to
+/// compare modified content, and the filter is chosen by attributes that the
+/// repository (or its `.git/info/attributes`) controls. Reading the config
+/// executes nothing, so list every configured filter name and override its
+/// drivers with an empty command for the status call. A name that cannot be
+/// passed safely as a `-c key=value` pair is a failed probe, never a skipped
+/// override.
+fn neutralised_filter_drivers(
+    repo_root: &Path,
+    timeout: Duration,
+) -> Result<Vec<String>, ProbeOutcome<Option<GitState>>> {
+    let listing = run_git(
+        repo_root,
+        &["config", "--name-only", "--get-regexp", r"^filter\."],
+        timeout,
+    )?;
+    // Exit status 1 is git's "no matching key": nothing to neutralise.
+    if listing.status.code() == Some(1) && listing.stdout.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !listing.status.success() {
+        return Err(ProbeOutcome::Unavailable(ProbeReason::Failed));
+    }
+    let Ok(text) = String::from_utf8(listing.stdout) else {
+        return Err(ProbeOutcome::Unavailable(ProbeReason::Failed));
+    };
+    let mut names = std::collections::BTreeSet::new();
+    for key in text.lines() {
+        let Some((name, _variable)) = key.strip_prefix("filter.").and_then(|k| k.rsplit_once('.'))
+        else {
+            continue;
+        };
+        if name.is_empty() || name.contains('=') {
+            return Err(ProbeOutcome::Unavailable(ProbeReason::Failed));
+        }
+        names.insert(name.to_owned());
+    }
+    Ok(names
+        .into_iter()
+        .flat_map(|name| {
+            ["clean", "smudge", "process"]
+                .into_iter()
+                .map(move |variable| format!("filter.{name}.{variable}="))
+                .chain(std::iter::once(format!("filter.{name}.required=false")))
+        })
+        .collect())
 }
 
 fn genuine_non_repository(path: &Path, output: &Output) -> bool {
